@@ -3,15 +3,12 @@
 Артефакт к разбору SIMMONS: [Две критические RCE в PHP — что закрыли 17 декабря и кого это касается](https://telegra.ph/Dve-kriticheskie-RCE-v-PHP-chto-zakryli-17-dekabrya-i-kogo-ehto-kasaetsya-12-18).
 Повод: [BleepingComputer, 17.12.2026](https://www.bleepingcomputer.com/news/security/php-fixes-two-critical-rce-flaws-in-apache-mod-php/).
 
-Артефакт к кейсу: k-01
-Тип: script
-
 ## Что делает
 
 Смотрит на заголовки ответа и говорит, раскрывает ли сервер версию PHP и не сидит ли он
 на ветке, где не закрыты две критические RCE в mod_php (CVE-2026-151113, CVE-2026-150630).
 
-Повод: релиз PHP от 17.12.2026. Исправленные сборки: 8.2.37, 8.3.38, 8.4.29, 8.5.14, 8.6.1.
+Исправленные сборки: 8.2.37, 8.3.38, 8.4.29, 8.5.14, 8.6.1.
 
 ## Запуск
 
