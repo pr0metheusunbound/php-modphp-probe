@@ -1,5 +1,8 @@
 # php-modphp-probe
 
+Артефакт к разбору SIMMONS: [Две критические RCE в PHP — что закрыли 17 декабря и кого это касается](https://telegra.ph/Dve-kriticheskie-RCE-v-PHP-chto-zakryli-17-dekabrya-i-kogo-ehto-kasaetsya-12-18).
+Повод: [BleepingComputer, 17.12.2026](https://www.bleepingcomputer.com/news/security/php-fixes-two-critical-rce-flaws-in-apache-mod-php/).
+
 Артефакт к кейсу: k-01
 Тип: script
 
