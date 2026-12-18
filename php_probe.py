@@ -1,149 +1,106 @@
 #!/usr/bin/env python3
-"""php_probe.py — что сервер рассказывает о своём PHP и не сидит ли он на уязвимой ветке.
-
-Проверяет только то, что видно снаружи: заголовки ответа. Ничего не эксплуатирует.
-
-    python3 php_probe.py --url https://example.com
-    python3 php_probe.py --url https://example.com --json
-
-Что показывает:
-  * отдаётся ли версия PHP в X-Powered-By (это же признак expose_php = On);
-  * ветка и версия, сравнение с исправленными сборками после двух критических RCE
-    в mod_php (CVE-2026-151113, CVE-2026-150630);
-  * похоже ли, что PHP работает как модуль Apache (mod_php) — по заголовку Server.
-
-Коды выхода: 0 — версия не раскрывается или она исправлена, 1 — уязвимая версия
-или раскрытая версия на EOL-ветке, 2 — версию определить не удалось.
-"""
+"""Сверка заголовка своего веб-приложения с выпусками PHP от 17.12.2026."""
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
+import math
 import re
 import sys
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
-# Исправленные сборки после релиза 17.12.2026 (CVE-2026-151113, CVE-2026-150630)
-FIXED = {"8.2": "8.2.37", "8.3": "8.3.38", "8.4": "8.4.29", "8.5": "8.5.14", "8.6": "8.6.1"}
-# Ветки, снятые с поддержки безопасности
-EOL_MAJORS = {"5", "7"}
-EOL_BRANCHES = {"8.0", "8.1"}
-
-
-def is_eol(br: str) -> bool:
-    if not br:
-        return False
-    return br.split(".")[0] in EOL_MAJORS or br in EOL_BRANCHES
+# Только два бюллетеня от 17 декабря. Не таблица последних доступных версий.
+FIXED = {"8.2": "8.2.37", "8.3": "8.3.38", "8.4": "8.4.29",
+         "8.5": "8.5.14", "8.6": "8.6.1"}
+EOL = {"4", "5", "7"}
+NOTICE = ("По HTTP-заголовку нельзя подтвердить mod_php, конфигурацию "
+          "и наличие патча. Сверьте пакет с бюллетенем поставщика.")
+VERSION = re.compile(r"PHP/([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,5})", re.I)
 
 
-def parse_version(value: str) -> tuple:
-    m = re.search(r"(\d+)\.(\d+)\.(\d+)", value or "")
-    if not m:
-        return ()
-    return tuple(int(x) for x in m.groups())
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Одна проверка не переходит на другую страницу или другой хост."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
-def branch(v: tuple) -> str:
-    if not v:
-        return ""
-    return f"{v[0]}.{v[1]}"
-
-
-def compare(v: tuple, fixed: str) -> str:
-    """'fixed' | 'vulnerable' | 'unknown'."""
-    fv = parse_version(fixed)
-    if not v or not fv:
-        return "unknown"
-    return "vulnerable" if v < fv else "fixed"
-
-
-def fetch_headers(url: str, timeout: float) -> tuple:
+def fetch_headers(url, timeout):
+    parts = urlsplit(url)
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or parts.username is not None or parts.port == 0):
+        raise ValueError("Нужен HTTP(S) URL без учётных данных")
     req = urllib.request.Request(url, method="GET",
-                                 headers={"User-Agent": "php-modphp-probe/1.0"})
+                                 headers={"User-Agent": "php-modphp-probe/1.1"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return dict(r.headers), r.status, None
-    except urllib.error.HTTPError as e:
-        return dict(e.headers), e.code, None
-    except Exception as e:  # noqa: BLE001
-        return {}, None, f"{type(e).__name__}: {e}"
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as r:
+            return r.headers, r.status
+    except urllib.error.HTTPError as exc:
+        with exc:
+            return exc.headers, exc.code
 
 
-def analyze(headers: dict, status) -> dict:
-    lower = {k.lower(): v for k, v in headers.items()}
-    powered = lower.get("x-powered-by", "")
-    server = lower.get("server", "")
-    php_ver = parse_version(powered) if "php" in powered.lower() else ()
-    br = branch(php_ver)
-    fixed_for_branch = FIXED.get(br)
-    state = "не раскрывается"
-    if php_ver:
-        if fixed_for_branch:
-            state = compare(php_ver, fixed_for_branch)
-        else:
-            state = "неизвестная ветка"
-    return {
-        "status": status,
-        "x_powered_by": powered,
-        "server": server,
-        "php_version": ".".join(map(str, php_ver)) if php_ver else "",
-        "branch": br,
-        "expose_php": bool(powered),
-        "fixed_for_branch": fixed_for_branch or "",
-        "state": state,
-        "eol_branch": is_eol(br),
-        "looks_like_apache": "apache" in server.lower(),
-    }
+def analyze(headers, status):
+    # HTTPMessage.items() сохраняет повторы. Не сворачиваем их в dict.
+    fields = [str(v).strip() for k, v in headers.items() if k.lower() == "x-powered-by"]
+    info = dict(status=status, x_powered_by=fields, php_version=None, branch=None,
+                fixed_for_branch=None, eol_branch=None, notice=NOTICE)
+
+    def result(state, code, reason):
+        return dict(info, state=state, exit_code=code, reason=reason)
+
+    if not 200 <= status < 300:
+        return result("http_error", 2, f"HTTP {status}. Сравнение не выполнено")
+    if not fields:
+        return result("missing", 2, "Заголовка X-Powered-By в ответе нет")
+    if len(fields) != 1:
+        return result("ambiguous", 2, "Несколько X-Powered-By. Проверьте источник заголовков")
+    match = VERSION.fullmatch(fields[0])
+    if not match:
+        return result("unparsed", 2, "Нет однозначной версии PHP в формате PHP/X.Y.Z")
+    version = tuple(map(int, match.groups()))
+    major, minor, _ = version
+    br = f"{major}.{minor}"
+    full = ".".join(map(str, version))
+    threshold = FIXED.get(br)
+    info.update(php_version=full, branch=br, fixed_for_branch=threshold)
+    if str(major) in EOL or br in ("8.0", "8.1"):
+        info["eol_branch"] = True
+        return result("eol", 1, f"Поддержка ветки {br} проектом PHP завершена. "
+                      "Проверьте поддержку поставщика и план обновления")
+    if not threshold:
+        return result("unknown_branch", 2, f"Для ветки {br} нет данных в таблице")
+    info["eol_branch"] = False  # В пределах снимка на 17.12.2026.
+    if version < tuple(map(int, threshold.split("."))):
+        return result("below", 1, f"Указанная версия {full} ниже {threshold}. "
+                      "Проверьте исправления в установленном пакете")
+    return result("at_or_above", 0, f"Указанная версия {full} не ниже {threshold}")
 
 
-def verdict(a: dict) -> tuple:
-    if a["state"] == "vulnerable":
-        return "ОБНОВИТЬ", (f"версия PHP {a['php_version']} ниже исправленной "
-                            f"{a['fixed_for_branch']} — обе критические RCE в mod_php не закрыты")
-    if a["eol_branch"]:
-        return "ОБНОВИТЬ", f"ветка PHP {a['branch']} снята с поддержки безопасности"
-    if a["state"] == "fixed":
-        return "OK", f"версия {a['php_version']} не ниже исправленной {a['fixed_for_branch']}"
-    if a["expose_php"]:
-        return "ВНИМАНИЕ", "версия раскрывается, но ветку определить не удалось — проверить вручную"
-    return "OK", "версия PHP снаружи не раскрывается"
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Снаружи: версия PHP и уязвимая ли ветка")
-    ap.add_argument("--url", required=True)
-    ap.add_argument("--timeout", type=float, default=10.0)
-    ap.add_argument("--json", action="store_true")
-    a = ap.parse_args()
-
-    if not a.url.startswith(("http://", "https://")):
-        raise SystemExit("нужен http(s) URL")
-
-    headers, status, err = fetch_headers(a.url, a.timeout)
-    if err:
-        raise SystemExit(f"запрос не удался: {err}")
-
-    info = analyze(headers, status)
-    v, why = verdict(info)
-
-    if a.json:
-        print(json.dumps({"url": a.url, **info, "verdict": v, "reason": why},
-                         ensure_ascii=False, indent=2))
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", required=True, help="Страница своего приложения")
+    parser.add_argument("--timeout", type=float, default=10.0)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            raise ValueError("Таймаут должен быть конечным положительным числом")
+        data = analyze(*fetch_headers(args.url, args.timeout))
+    except (OSError, ValueError, OverflowError, http.client.HTTPException) as exc:
+        data = dict(status=None, state="request_error", exit_code=2,
+                    reason=f"Проверка не выполнена — {exc}", notice=NOTICE)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
-        print(f"цель: {a.url}  (HTTP {status})")
-        print(f"  Server:        {info['server'] or '—'}")
-        print(f"  X-Powered-By:  {info['x_powered_by'] or '—'}")
-        print(f"  версия PHP:    {info['php_version'] or 'не раскрывается'}"
-              + (f" (ветка {info['branch']})" if info["branch"] else ""))
-        print(f"  исправленная:  {info['fixed_for_branch'] or '—'}")
-        print(f"  похоже на Apache: {'да' if info['looks_like_apache'] else 'нет'}")
-        print(f"\nвердикт: {v} — {why}")
-        if v != "OK":
-            print("что делать: обновить PHP до исправленной сборки ветки; отдавать статические"
-                  " страницы ошибок вместо PHP-скриптов как временную меру; в php.ini expose_php = Off")
-    sys.exit(0 if v == "OK" else (1 if v == "ОБНОВИТЬ" else 2))
+        if data.get("php_version"):
+            print("Версия в ответе —", data["php_version"])
+        print(data["reason"])
+        print(data["notice"])
+    return data["exit_code"]
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
